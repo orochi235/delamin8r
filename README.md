@@ -16,6 +16,9 @@ That's the whole setup. The stylesheet injects itself — into the container's
 shadow root if that is where it lives — the pointer starts driving it, and
 `handle.destroy()` puts the DOM back exactly as it was.
 
+A container that is already wrapped gives back the handle it has, and the new
+options are ignored. Destroy that one first to change them.
+
 React:
 
 ```jsx

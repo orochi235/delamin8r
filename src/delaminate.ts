@@ -1,16 +1,14 @@
 import { collect, DEFAULT_LIFT, fit } from './depth.js'
 import { fuse, orientationDriver, orientationSupported, pointerDriver, requestOrientationPermission, scrollDriver } from './drivers.js'
+import { Loan } from './loan.js'
 import { approach, join, leave, wake } from './loop.js'
 import { injectStyles, styleRootFor } from './styles.js'
 import type { Driver, DriverName, Mode, Plane, DelaminateHandle, DelaminateOptions } from './types.js'
 
 const clamp = (n: number) => (n < -1 ? -1 : n > 1 ? 1 : n)
 
-/** Leave no empty `class=""` / `style=""` behind on an element we only borrowed. */
-function tidy(el: HTMLElement): void {
-  if (el.classList.length === 0) el.removeAttribute('class')
-  if (el.style.length === 0) el.removeAttribute('style')
-}
+/** The live handle on each wrapped container. */
+const wrapped = new WeakMap<HTMLElement, DelaminateHandle>()
 
 /**
  * Properties that force `transform-style` to a used value of flat, taking the
@@ -74,8 +72,14 @@ function sized(box: DOMRect, mode: Mode, o: DelaminateOptions) {
  * Turn `container` into a parallax window. Every element in its subtree becomes
  * a Z plane, ordered by `z-index` where it is set and document order where it
  * is not, and the whole stack swings with whatever is driving it.
+ *
+ * A container that is already wrapped gives back its handle, whatever `options`
+ * say: two instances would each write the same properties.
  */
 export function delaminate(container: HTMLElement, options: DelaminateOptions & { deck?: HTMLElement } = {}): DelaminateHandle {
+  const existing = wrapped.get(container)
+  if (existing) return existing
+
   const cfg = resolve(options)
   if (options.injectStyles !== false) injectStyles(styleRootFor(container))
 
@@ -93,25 +97,23 @@ export function delaminate(container: HTMLElement, options: DelaminateOptions & 
       stage.appendChild(injectedDeck)
       deck = injectedDeck
     }
-    deck.classList.add('dl-deck')
   }
 
   const root = deck ?? stage
   let planes: Plane[] = []
 
-  stage.classList.add('dl-stage', cfg.mode === 'window' ? 'dl-window' : 'dl-tilt')
-  stage.style.setProperty('--dl-tilt', `${cfg.tilt}deg`)
-  stage.style.setProperty('--dl-recoil', `${cfg.recoil}px`)
+  const stageLoan = new Loan(stage)
+  const deckLoan = deck && new Loan(deck)
+  let planeLoans: Loan[] = []
+
+  deckLoan?.addClass('dl-deck')
+  stageLoan.addClass('dl-stage', cfg.mode === 'window' ? 'dl-window' : 'dl-tilt')
+  stageLoan.setProperty('--dl-tilt', `${cfg.tilt}deg`)
+  stageLoan.setProperty('--dl-recoil', `${cfg.recoil}px`)
 
   const clear = () => {
-    for (const p of planes) {
-      p.el.classList.remove('dl-plane', 'dl-leaf')
-      p.el.style.removeProperty('--dl-z')
-      p.el.style.removeProperty('--dl-s')
-      p.el.style.removeProperty('--dl-d')
-      p.el.style.removeProperty('--dl-o')
-      tidy(p.el)
-    }
+    for (const loan of planeLoans) loan.restore()
+    planeLoans = []
   }
 
   const driftAt = (z: number) => (z >= 0 ? z * cfg.drift.near : z * cfg.drift.far)
@@ -147,27 +149,29 @@ export function delaminate(container: HTMLElement, options: DelaminateOptions & 
     const cy = box.top + box.height / 2
     const boxes = cfg.scaleCompensate ? planes.map((plane) => plane.el.getBoundingClientRect()) : []
 
-    stage.style.setProperty('--dl-perspective', `${Math.round(dim.perspective)}px`)
-    stage.style.setProperty('--dl-swing', `${dim.swing.toFixed(1)}px`)
+    stageLoan.setProperty('--dl-perspective', `${Math.round(dim.perspective)}px`)
+    stageLoan.setProperty('--dl-swing', `${dim.swing.toFixed(1)}px`)
 
+    planeLoans = planes.map((plane) => new Loan(plane.el))
     planes.forEach((plane, i) => {
+      const loan = planeLoans[i]!
       // A plane's own scale is applied to its descendants, so both its Z and
       // its drift are divided back out by whatever the ancestors already did.
       const parentScale = cfg.scaleCompensate ? 1 - plane.parentZ / p : 1
       const localZ = (plane.z - plane.parentZ) / parentScale
       const localDrift = (driftAt(plane.z) - driftAt(plane.parentZ)) / parentScale
-      plane.el.style.setProperty('--dl-z', `${localZ.toFixed(2)}px`)
-      plane.el.style.setProperty('--dl-d', `${localDrift.toFixed(2)}px`)
+      loan.setProperty('--dl-z', `${localZ.toFixed(2)}px`)
+      loan.setProperty('--dl-d', `${localDrift.toFixed(2)}px`)
       if (cfg.scaleCompensate) {
         // Scaling about the stage center - the same point perspective projects
         // from - cancels the magnification in position as well as in size, so
         // a wrapped panel is identical until something actually moves.
         const r = boxes[i]!
-        plane.el.style.setProperty('--dl-s', ((1 - plane.z / p) / (1 - plane.parentZ / p)).toFixed(5))
-        plane.el.style.setProperty('--dl-o', `${(cx - r.left).toFixed(1)}px ${(cy - r.top).toFixed(1)}px`)
+        loan.setProperty('--dl-s', ((1 - plane.z / p) / (1 - plane.parentZ / p)).toFixed(5))
+        loan.setProperty('--dl-o', `${(cx - r.left).toFixed(1)}px ${(cy - r.top).toFixed(1)}px`)
       }
-      plane.el.classList.add('dl-plane')
-      if (!branch.has(plane.el)) plane.el.classList.add('dl-leaf')
+      loan.addClass('dl-plane')
+      if (!branch.has(plane.el)) loan.addClass('dl-leaf')
     })
 
     // Everything above wrote to the subtree the observer is watching. Dropping
@@ -201,10 +205,10 @@ export function delaminate(container: HTMLElement, options: DelaminateOptions & 
     now.y = approach(now.y, target.y, cfg.ease, dt)
     now.mx = approach(now.mx, target.mx, cfg.ease, dt)
     now.my = approach(now.my, target.my, cfg.ease, dt)
-    stage.style.setProperty('--dl-px', now.x.toFixed(4))
-    stage.style.setProperty('--dl-py', now.y.toFixed(4))
-    stage.style.setProperty('--dl-mx', `${now.mx.toFixed(2)}%`)
-    stage.style.setProperty('--dl-my', `${now.my.toFixed(2)}%`)
+    stageLoan.setProperty('--dl-px', now.x.toFixed(4))
+    stageLoan.setProperty('--dl-py', now.y.toFixed(4))
+    stageLoan.setProperty('--dl-mx', `${now.mx.toFixed(2)}%`)
+    stageLoan.setProperty('--dl-my', `${now.my.toFixed(2)}%`)
     return (
       Math.abs(now.x - target.x) > 1e-4 ||
       Math.abs(now.y - target.y) > 1e-4 ||
@@ -310,7 +314,7 @@ export function delaminate(container: HTMLElement, options: DelaminateOptions & 
   const onReducedChange = () => attach(spec)
   reduced.addEventListener('change', onReducedChange)
 
-  return {
+  const handle: DelaminateHandle = {
     stage,
     get planes() {
       return planes
@@ -350,6 +354,7 @@ export function delaminate(container: HTMLElement, options: DelaminateOptions & 
     destroy() {
       if (destroyed) return
       destroyed = true
+      wrapped.delete(container)
       observer.disconnect()
       resizer.disconnect()
       watcher?.disconnect()
@@ -359,19 +364,14 @@ export function delaminate(container: HTMLElement, options: DelaminateOptions & 
       leave(tick)
       clear()
       planes = []
-      stage.classList.remove('dl-stage', 'dl-window', 'dl-tilt')
-      for (const prop of ['--dl-perspective', '--dl-swing', '--dl-tilt', '--dl-recoil', '--dl-px', '--dl-py', '--dl-mx', '--dl-my']) {
-        stage.style.removeProperty(prop)
-      }
-      tidy(stage)
-      if (deck) {
-        deck.classList.remove('dl-deck')
-        tidy(deck)
-      }
+      stageLoan.restore()
+      deckLoan?.restore()
       if (injectedDeck) {
         while (injectedDeck.firstChild) stage.appendChild(injectedDeck.firstChild)
         injectedDeck.remove()
       }
     },
   }
+  wrapped.set(container, handle)
+  return handle
 }
